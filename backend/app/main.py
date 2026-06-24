@@ -60,6 +60,12 @@ class InstallRequest(BaseModel):
     mode: InstallMode = InstallMode.AUTO
 
 
+class BatchInstallRequest(BaseModel):
+    skill_ids: list[str]
+    agent_ids: list[str]
+    mode: InstallMode = InstallMode.AUTO
+
+
 @app.get("/api/health")
 def health() -> dict:
     return {"ok": True, "service": "ai-skills-workbench-core"}
@@ -206,6 +212,11 @@ def install_skill(request: InstallRequest) -> dict:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except OSError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/installations/batch")
+def batch_install_skills(request: BatchInstallRequest) -> dict:
+    return installer.batch_install(request.skill_ids, request.agent_ids, request.mode)
 
 
 @app.delete("/api/installations/{agent_id}/{skill_id}")
@@ -370,4 +381,134 @@ def import_discovered_skill(req: ImportDiscoveredRequest) -> dict:
         "target": req.target,
         "mode": mode,
         "path": str(target_path),
+    }
+
+
+# ── Collections ──────────────────────────────────────────────────────
+
+class CollectionRequest(BaseModel):
+    name: str
+    description: str = ""
+
+class CollectionUpdateRequest(BaseModel):
+    name: str | None = None
+    description: str | None = None
+
+class CollectionItemRequest(BaseModel):
+    skill_id: str
+
+class CollectionInstallRequest(BaseModel):
+    agent_ids: list[str]
+    mode: InstallMode = InstallMode.AUTO
+
+class CollectionImportRequest(BaseModel):
+    data: dict
+
+
+@app.get("/api/collections")
+def list_collections_api() -> list[dict]:
+    return store.list_collections()
+
+
+@app.post("/api/collections")
+def create_collection_api(req: CollectionRequest) -> dict:
+    return store.create_collection(req.name, req.description)
+
+
+@app.get("/api/collections/{cid}")
+def get_collection_api(cid: str) -> dict:
+    c = store.get_collection(cid)
+    if c is None:
+        raise HTTPException(status_code=404, detail=f"collection not found: {cid}")
+    c["items"] = store.list_collection_items(cid)
+    return c
+
+
+@app.put("/api/collections/{cid}")
+def update_collection_api(cid: str, req: CollectionUpdateRequest) -> dict:
+    try:
+        store.update_collection(cid, name=req.name, description=req.description)
+        return store.get_collection(cid)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.delete("/api/collections/{cid}")
+def delete_collection_api(cid: str) -> dict:
+    try:
+        store.delete_collection(cid)
+        return {"status": "deleted"}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/collections/{cid}/items")
+def add_collection_item_api(cid: str, req: CollectionItemRequest) -> dict:
+    try:
+        return store.add_collection_item(cid, req.skill_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.delete("/api/collections/{cid}/items/{skill_id}")
+def remove_collection_item_api(cid: str, skill_id: str) -> dict:
+    try:
+        store.remove_collection_item(cid, skill_id)
+        return {"status": "removed"}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/collections/{cid}/install")
+def install_collection_api(cid: str, req: CollectionInstallRequest) -> dict:
+    c = store.get_collection(cid)
+    if c is None:
+        raise HTTPException(status_code=404, detail=f"collection not found: {cid}")
+    items = store.list_collection_items(cid)
+    skill_ids = [item["skill_id"] for item in items]
+    if not skill_ids:
+        return {"succeeded": [], "failed": [], "message": "collection is empty"}
+    return installer.batch_install(skill_ids, req.agent_ids, req.mode)
+
+
+@app.get("/api/collections/{cid}/export")
+def export_collection_api(cid: str) -> dict:
+    c = store.get_collection(cid)
+    if c is None:
+        raise HTTPException(status_code=404, detail=f"collection not found: {cid}")
+    items = store.list_collection_items(cid)
+    return {
+        "version": 1,
+        "name": c["name"],
+        "description": c["description"] or "",
+        "skills": [item["skill_id"] for item in items],
+        "createdAt": c["created_at"],
+        "exportedFrom": "skills-manage",
+    }
+
+
+@app.post("/api/collections/import")
+def import_collection_api(req: CollectionImportRequest) -> dict:
+    data = req.data
+    name = data.get("name")
+    if not name:
+        raise HTTPException(status_code=400, detail="missing 'name' in import data")
+    description = data.get("description", "")
+    c = store.create_collection(name, description)
+    imported_skills = []
+    skipped_skills = []
+    for skill_id in data.get("skills", []):
+        # Only add skills that exist in the local database
+        if store.get_skill(skill_id) is not None:
+            store.add_collection_item(c["id"], skill_id)
+            imported_skills.append(skill_id)
+        else:
+            skipped_skills.append(skill_id)
+    return {
+        "collection_id": c["id"],
+        "name": c["name"],
+        "imported": imported_skills,
+        "skipped": skipped_skills,
     }

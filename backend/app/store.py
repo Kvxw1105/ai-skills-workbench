@@ -91,6 +91,29 @@ class SkillStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS collections (
+                    id          TEXT PRIMARY KEY,
+                    name        TEXT NOT NULL,
+                    description TEXT,
+                    created_at  TEXT NOT NULL,
+                    updated_at  TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS collection_items (
+                    collection_id TEXT NOT NULL,
+                    skill_id      TEXT NOT NULL,
+                    sort_order    INTEGER NOT NULL DEFAULT 0,
+                    added_at      TEXT NOT NULL,
+                    PRIMARY KEY (collection_id, skill_id),
+                    FOREIGN KEY (collection_id) REFERENCES collections(id) ON DELETE CASCADE
+                )
+                """
+            )
 
     def upsert_discovered_agent(self, agent: dict[str, object]) -> None:
         with self._connect() as conn:
@@ -322,3 +345,129 @@ class SkillStore:
                 conn.execute(
                     "DELETE FROM discovered_skills WHERE id = ?", (row["id"],)
                 )
+
+    # ── Collections ──────────────────────────────────────────────────────
+
+    def _gen_id(self) -> str:
+        import uuid
+        return uuid.uuid4().hex[:12]
+
+    def create_collection(self, name: str, description: str = "") -> dict[str, Any]:
+        cid = self._gen_id()
+        now = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO collections (id, name, description, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (cid, name, description or None, now, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM collections WHERE id = ?", (cid,)
+            ).fetchone()
+        return dict(row)
+
+    def list_collections(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT c.*, COUNT(ci.skill_id) AS item_count"
+                " FROM collections c LEFT JOIN collection_items ci ON c.id = ci.collection_id"
+                " GROUP BY c.id ORDER BY c.updated_at DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_collection(self, collection_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM collections WHERE id = ?", (collection_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def update_collection(
+        self, collection_id: str, name: str | None = None, description: str | None = None
+    ) -> None:
+        now = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM collections WHERE id = ?", (collection_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"collection not found: {collection_id}")
+            if name is not None:
+                conn.execute(
+                    "UPDATE collections SET name = ?, updated_at = ? WHERE id = ?",
+                    (name, now, collection_id),
+                )
+            if description is not None:
+                conn.execute(
+                    "UPDATE collections SET description = ?, updated_at = ? WHERE id = ?",
+                    (description, now, collection_id),
+                )
+
+    def delete_collection(self, collection_id: str) -> None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM collections WHERE id = ?", (collection_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"collection not found: {collection_id}")
+            conn.execute(
+                "DELETE FROM collection_items WHERE collection_id = ?", (collection_id,)
+            )
+            conn.execute(
+                "DELETE FROM collections WHERE id = ?", (collection_id,)
+            )
+
+    def add_collection_item(self, collection_id: str, skill_id: str) -> dict[str, Any]:
+        now = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM collections WHERE id = ?", (collection_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"collection not found: {collection_id}")
+            max_order = conn.execute(
+                "SELECT COALESCE(MAX(sort_order), -1) AS mx FROM collection_items"
+                " WHERE collection_id = ?",
+                (collection_id,),
+            ).fetchone()["mx"]
+            try:
+                conn.execute(
+                    "INSERT INTO collection_items (collection_id, skill_id, sort_order, added_at)"
+                    " VALUES (?, ?, ?, ?)",
+                    (collection_id, skill_id, max_order + 1, now),
+                )
+            except sqlite3.IntegrityError:
+                raise ValueError(f"skill '{skill_id}' already in collection '{collection_id}'")
+            conn.execute(
+                "UPDATE collections SET updated_at = ? WHERE id = ?", (now, collection_id)
+            )
+            item = conn.execute(
+                "SELECT * FROM collection_items WHERE collection_id = ? AND skill_id = ?",
+                (collection_id, skill_id),
+            ).fetchone()
+        return dict(item)
+
+    def remove_collection_item(self, collection_id: str, skill_id: str) -> None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT skill_id FROM collection_items WHERE collection_id = ? AND skill_id = ?",
+                (collection_id, skill_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"skill '{skill_id}' not in collection '{collection_id}'")
+            conn.execute(
+                "DELETE FROM collection_items WHERE collection_id = ? AND skill_id = ?",
+                (collection_id, skill_id),
+            )
+            conn.execute(
+                "UPDATE collections SET updated_at = ? WHERE id = ?",
+                (datetime.now(UTC).isoformat(), collection_id),
+            )
+
+    def list_collection_items(self, collection_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM collection_items WHERE collection_id = ? ORDER BY sort_order",
+                (collection_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
