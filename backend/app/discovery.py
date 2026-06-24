@@ -301,6 +301,8 @@ class ProjectScanner:
                     "dir_path": str(entry),
                     "platform_id": platform_id,
                     "platform_name": display_name,
+                    "project_path": str(project_dir),
+                    "project_name": project_dir.name,
                 })
         return skills
 
@@ -333,6 +335,8 @@ class ProjectScanner:
                     "dir_path": str(entry),
                     "platform_id": OBSIDIAN_PLATFORM_ID,
                     "platform_name": OBSIDIAN_PLATFORM_NAME,
+                    "project_path": vault_str,
+                    "project_name": vault_dir.name,
                 }
         if selected:
             seen.add(vault_str)
