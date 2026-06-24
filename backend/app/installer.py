@@ -74,6 +74,32 @@ class SkillInstaller:
         copy_tree(canonical_dir, target_path)
         return self._record_install(InstallRecord(skill_id, agent_id, str(target_path), "copy", None))
 
+    def batch_install(
+        self,
+        skill_ids: list[str],
+        agent_ids: list[str],
+        mode: InstallMode = InstallMode.AUTO,
+    ) -> dict:
+        succeeded: list[dict] = []
+        failed: list[dict] = []
+        for skill_id in skill_ids:
+            for agent_id in agent_ids:
+                try:
+                    record = self.install(skill_id, agent_id, mode)
+                    succeeded.append({
+                        "skill_id": record.skill_id,
+                        "agent_id": record.agent_id,
+                        "installed_path": record.installed_path,
+                        "mode": record.mode,
+                    })
+                except Exception as exc:
+                    failed.append({
+                        "skill_id": skill_id,
+                        "agent_id": agent_id,
+                        "error": str(exc),
+                    })
+        return {"succeeded": succeeded, "failed": failed}
+
     def uninstall(self, skill_id: str, agent_id: str) -> dict:
         platform = self.registry.get_platform(agent_id)
         record = self.registry.store.get_installation(skill_id, agent_id) if self.registry.store else None
