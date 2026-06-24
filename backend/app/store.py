@@ -76,6 +76,21 @@ class SkillStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS discovered_skills (
+                    id             TEXT PRIMARY KEY,
+                    name           TEXT NOT NULL,
+                    description    TEXT,
+                    file_path      TEXT NOT NULL,
+                    dir_path       TEXT NOT NULL,
+                    platform_id    TEXT NOT NULL,
+                    project_path   TEXT NOT NULL,
+                    project_name   TEXT NOT NULL,
+                    discovered_at  TEXT NOT NULL
+                )
+                """
+            )
 
     def upsert_discovered_agent(self, agent: dict[str, object]) -> None:
         with self._connect() as conn:
@@ -257,3 +272,53 @@ class SkillStore:
             if row["is_builtin"]:
                 raise PermissionError("cannot delete builtin scan root")
             conn.execute("DELETE FROM scan_roots WHERE id = ?", (root_id,))
+
+    def upsert_discovered_skill(self, skill: dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO discovered_skills
+                (id, name, description, file_path, dir_path, platform_id,
+                 project_path, project_name, discovered_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (skill["id"], skill["name"], skill.get("description"),
+                 skill["file_path"], skill["dir_path"], skill["platform_id"],
+                 skill["project_path"], skill["project_name"],
+                 datetime.now(UTC).isoformat()),
+            )
+
+    def list_discovered_skills(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM discovered_skills ORDER BY project_name, name"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_discovered_skill(self, skill_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM discovered_skills WHERE id = ?", (skill_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_discovered_skill(self, skill_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM discovered_skills WHERE id = ?", (skill_id,))
+
+    def reconcile_discovered_skills(
+        self, scan_root_path: str, found_skill_ids: list[str]
+    ) -> None:
+        with self._connect() as conn:
+            all_rows = conn.execute(
+                "SELECT id, project_path FROM discovered_skills"
+            ).fetchall()
+            found_set = set(found_skill_ids)
+            for row in all_rows:
+                if row["id"] in found_set:
+                    continue
+                if not row["project_path"].startswith(scan_root_path):
+                    continue
+                conn.execute(
+                    "DELETE FROM discovered_skills WHERE id = ?", (row["id"],)
+                )
