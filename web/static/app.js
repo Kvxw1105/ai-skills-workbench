@@ -98,44 +98,192 @@ async function renderPlatforms() {
 
 // --- Discover ---
 async function renderDiscover() {
-  render(`<h2>发现 Agent</h2><div class="loading"><button class="btn-primary" onclick="runDiscover()">开始扫描</button><p style="margin-top:12px;color:#86868b">扫描 Home 目录下未识别的 Skills 目录</p></div>`);
-}
+  const [rootsResp, resultsResp] = await Promise.all([
+    fetch(`${API}/scan-roots`),
+    fetch(`${API}/discover/projects/results`),
+  ]);
+  const roots = await rootsResp.json();
+  const discovered = await resultsResp.json();
 
-window.runDiscover = async function() {
-  render(`<h2>发现 Agent</h2><div class="loading">扫描中...</div>`);
-  try {
-    const r = await apiAction('POST', '/discover/scan');
-    const all = r.candidates || [];
-    render(`
-      <h2>发现 Agent</h2>
-      ${all.length === 0 ? '<div class="card"><p>没有发现新的 Agent 目录。</p></div>' : `
-      <div class="card">
-        <p style="margin-bottom:12px">发现 <strong>${all.length}</strong> 个未识别的 Agent 目录：</p>
-        ${all.map(a => `
-          <div class="flex" style="padding:8px 0;border-bottom:1px solid #f0f0f2" data-aid="${a.agent_id}">
-            <span style="flex:1">
-              <strong>${a.display_name}</strong>
-              <div style="font-size:12px;color:#86868b">${a.global_skills_dir} (${a.skill_count}个skill)</div>
-            </span>
-            <button class="btn-sm btn-outline" onclick="removeAgent('${a.agent_id}')" style="color:#ff3b30">× 移除</button>
+  render(`
+    <h2>项目发现</h2>
+    <section class="card">
+      <h3>扫描根目录</h3>
+      <div id="scan-roots-list">
+        ${roots.length === 0 ? '<p style="color:#86868b">尚未添加扫描根目录</p>' : roots.map(r => `
+          <div style="display:flex;align-items:center;gap:8px;margin:4px 0;padding:4px 0;border-bottom:1px solid #f0f0f2">
+            <input type="checkbox" ${r.is_active ? 'checked' : ''}
+              onchange="toggleScanRoot(${r.id}, this.checked)">
+            <strong>${r.label || r.path}</strong>
+            <span style="color:#86868b;font-size:12px;flex:1;overflow:hidden;text-overflow:ellipsis">${r.path}</span>
+            ${r.is_builtin ? '<span class="badge installed">内置</span>' : `<button class="btn-sm btn-outline" onclick="deleteScanRoot(${r.id})" style="color:#ff3b30">✕</button>`}
           </div>
         `).join('')}
       </div>
-      <button class="btn-primary" onclick="confirmAll()">确认添加全部 ${all.length} 个</button>
-      `}
-    `);
-  } catch (e) { showError('扫描失败: ' + e.message); }
+      <div style="margin-top:12px;display:flex;gap:8px">
+        <input id="new-root-path" placeholder="/path/to/projects" style="flex:1;padding:6px 10px;border:1px solid #d2d2d7;border-radius:6px">
+        <button class="btn-primary" onclick="addScanRoot()">添加根目录</button>
+      </div>
+    </section>
+
+    <section class="card" style="margin-top:16px">
+      <h3>项目扫描</h3>
+      <p style="color:#86868b;font-size:13px">递归扫描根目录下的项目级 Skills（支持 Claude Code、Cursor、Qwen、Obsidian 等）</p>
+      <div style="margin-top:8px">
+        <button class="btn-primary" id="scan-btn" onclick="startProjectScan()">开始扫描</button>
+        <button class="btn-outline" onclick="cancelProjectScan()" style="margin-left:8px">取消</button>
+      </div>
+      <div id="scan-progress" style="margin-top:12px"></div>
+    </section>
+
+    <section class="card" style="margin-top:16px">
+      <h3>已发现的项目 Skills (${discovered.length})</h3>
+      ${discovered.length === 0 ? '<p style="color:#86868b">尚未发现项目级 Skills。添加扫描根目录并运行扫描。</p>' :
+        discovered.map(s => `
+          <div style="padding:10px 0;border-bottom:1px solid #f0f0f2">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <div>
+                <strong>${s.name}</strong>
+                <span class="badge ${s.platform_id === 'obsidian' ? 'external' : 'installed'}">${s.platform_id}</span>
+              </div>
+              <button class="btn-sm btn-primary" onclick="importSkill('${s.id}', 'central')">导入到中央库</button>
+            </div>
+            ${s.description ? `<p style="color:#666;font-size:13px;margin:4px 0 0">${s.description}</p>` : ''}
+            <div style="font-size:11px;color:#999;margin-top:2px">${s.project_name} — ${s.dir_path}</div>
+          </div>
+        `).join('')}
+    </section>
+
+    <section class="card" style="margin-top:16px">
+      <h3>Agent 发现（旧版）</h3>
+      <p style="color:#86868b;font-size:13px">扫描 Home 目录下未识别的全局 Skills 目录</p>
+      <button class="btn-outline" onclick="runAgentDiscover()" style="margin-top:8px">扫描 Agent</button>
+      <div id="agent-discover-results" style="margin-top:8px"></div>
+    </section>
+  `);
+}
+
+window.toggleScanRoot = async (id, active) => {
+  await apiAction('PUT', `/scan-roots/${id}`, { is_active: active });
+  route('#/discover');
+};
+
+window.deleteScanRoot = async (id) => {
+  try {
+    await apiAction('DELETE', `/scan-roots/${id}`);
+    route('#/discover');
+  } catch (e) { showError('删除失败: ' + e.message); }
+};
+
+window.addScanRoot = async () => {
+  const path = document.getElementById('new-root-path').value.trim();
+  if (!path) return;
+  try {
+    await apiAction('POST', '/scan-roots', { path });
+    route('#/discover');
+  } catch (e) { showError('添加失败: ' + e.message); }
+};
+
+let scanSource = null;
+window.startProjectScan = () => {
+  const prog = document.getElementById('scan-progress');
+  prog.innerHTML = '<span style="color:#0071e3">扫描中...</span>';
+  scanSource = new EventSource(`${API}/discover/projects`);
+
+  scanSource.addEventListener('found', (e) => {
+    const d = JSON.parse(e.data);
+    const el = document.createElement('div');
+    el.style.cssText = 'padding:4px 0;font-size:13px';
+    el.innerHTML = `✓ <strong>${d.project_name}</strong> (${d.skills.length} skills)`;
+    prog.appendChild(el);
+  });
+
+  scanSource.addEventListener('complete', (e) => {
+    const d = JSON.parse(e.data);
+    prog.innerHTML = `<div style="color:#34c759;font-weight:500">✓ 扫描完成: ${d.total_projects} 个项目, ${d.total_skills} 个 Skills</div>`;
+    scanSource.close();
+    scanSource = null;
+    setTimeout(() => route('#/discover'), 1500);
+  });
+
+  scanSource.addEventListener('error', (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      prog.innerHTML = `<div style="color:#ff3b30">错误: ${d.message}</div>`;
+    } catch {
+      prog.innerHTML = '<div style="color:#ff3b30">扫描出错或已取消</div>';
+    }
+    scanSource.close();
+    scanSource = null;
+  });
+
+  scanSource.onerror = () => {
+    if (scanSource) { scanSource.close(); scanSource = null; }
+    if (!prog.querySelector('[style*="color"]')) {
+      prog.innerHTML = '<div style="color:#86868b">扫描已取消</div>';
+    }
+  };
+};
+
+window.cancelProjectScan = () => {
+  if (scanSource) { scanSource.close(); scanSource = null; }
+  fetch(`${API}/discover/projects/cancel`, { method: 'POST' });
+  const prog = document.getElementById('scan-progress');
+  if (prog) prog.innerHTML = '<span style="color:#86868b">已取消</span>';
+};
+
+window.importSkill = async (skillId, target) => {
+  try {
+    const resp = await fetch(`${API}/discover/projects/import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ skill_id: skillId, target }),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      alert(`导入成功: ${data.skill_id} → ${data.target}`);
+      route('#/discover');
+    } else {
+      const err = await resp.json();
+      alert('导入失败: ' + (err.detail || resp.statusText));
+    }
+  } catch (e) { showError('导入失败: ' + e.message); }
+};
+
+// Legacy agent discover (kept for backward compatibility)
+window.runAgentDiscover = async function() {
+  const el = document.getElementById('agent-discover-results');
+  el.innerHTML = '扫描中...';
+  try {
+    const r = await apiAction('POST', '/discover/scan');
+    const all = r.candidates || [];
+    if (all.length === 0) {
+      el.innerHTML = '<p style="color:#86868b">没有发现新的 Agent 目录。</p>';
+      return;
+    }
+    el.innerHTML = `
+      <p>发现 <strong>${all.length}</strong> 个未识别的 Agent 目录：</p>
+      ${all.map(a => `
+        <div style="display:flex;align-items:center;gap:8px;padding:4px 0">
+          <strong>${a.display_name}</strong>
+          <span style="color:#86868b;font-size:12px">${a.global_skills_dir}</span>
+          <button class="btn-sm btn-outline" onclick="removeAgent('${a.agent_id}')" style="color:#ff3b30">✕</button>
+        </div>
+      `).join('')}
+      <button class="btn-primary" onclick="confirmAll()" style="margin-top:8px">确认添加全部</button>
+    `;
+  } catch (e) { el.innerHTML = '<span style="color:#ff3b30">扫描失败: ' + e.message + '</span>'; }
 };
 
 window.removeAgent = async function(id) {
   await apiAction('POST', '/discover/confirm', { agent_ids: [], remove_ids: [id] });
-  runDiscover();
+  runAgentDiscover();
 };
 
 window.confirmAll = async function() {
   const r = await apiAction('POST', '/discover/scan');
   const ids = (r.candidates || []).map(a => a.agent_id);
-  if (ids.length === 0) return route('#/platforms');
+  if (ids.length === 0) return;
   await apiAction('POST', '/discover/confirm', { agent_ids: ids, remove_ids: [] });
   route('#/platforms');
 };
