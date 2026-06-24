@@ -1,18 +1,21 @@
 from __future__ import annotations
 
+import threading
 from dataclasses import asdict
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from .discovery import scan_home_for_agents, set_builtin_dirs
+from .discovery import default_scan_roots, scan_home_for_agents, set_builtin_dirs
 from .installer import SkillInstaller
 from .matrix import build_install_matrix
 from .models import InstallMode, PlatformTarget
 from .platforms import builtin_platforms
+from .project_discovery import stream_project_scan
 from .skill_registry import SkillRegistry
 from .store import SkillStore
 from .validator import SkillValidator
@@ -213,3 +216,83 @@ def uninstall_skill(agent_id: str, skill_id: str) -> dict:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+# ── Scan Root CRUD ──────────────────────────────────────────────────────
+
+class ScanRootRequest(BaseModel):
+    path: str
+    label: str | None = None
+
+class ScanRootUpdate(BaseModel):
+    label: str | None = None
+    is_active: bool | None = None
+
+class ImportDiscoveredRequest(BaseModel):
+    skill_id: str
+    target: str  # "central" or agent_id
+    method: str = "auto"
+
+
+@app.get("/api/scan-roots")
+def list_scan_roots_api() -> list[dict]:
+    return store.list_scan_roots()
+
+
+@app.post("/api/scan-roots")
+def add_scan_root_api(req: ScanRootRequest) -> dict:
+    try:
+        return store.add_scan_root(req.path, req.label)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.put("/api/scan-roots/{root_id}")
+def update_scan_root_api(root_id: int, req: ScanRootUpdate) -> dict:
+    try:
+        store.update_scan_root(root_id, label=req.label, is_active=req.is_active)
+        roots = store.list_scan_roots()
+        return next(r for r in roots if r["id"] == root_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except StopIteration as exc:
+        raise HTTPException(status_code=404, detail=f"scan root not found: {root_id}") from exc
+
+
+@app.delete("/api/scan-roots/{root_id}")
+def delete_scan_root_api(root_id: int) -> dict:
+    try:
+        store.delete_scan_root(root_id)
+        return {"status": "deleted"}
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+# ── Project Discovery (SSE) ──────────────────────────────────────────────
+
+_cancel_event = threading.Event()
+
+
+@app.get("/api/discover/projects")
+async def scan_projects(request: Request) -> StreamingResponse:
+    _cancel_event.clear()
+    roots = store.list_scan_roots()
+    if not roots:
+        roots = default_scan_roots(Path.home())
+    return StreamingResponse(
+        stream_project_scan(store, roots, list(registry.platforms.values()), _cancel_event),
+        media_type="text/event-stream",
+    )
+
+
+@app.post("/api/discover/projects/cancel")
+def cancel_scan() -> dict:
+    _cancel_event.set()
+    return {"status": "cancelled"}
+
+
+@app.get("/api/discover/projects/results")
+def get_discovered_results() -> list[dict]:
+    return store.list_discovered_skills()
