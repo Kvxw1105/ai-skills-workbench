@@ -149,6 +149,22 @@ PROJECT_SCAN_SKIP_DIRS = frozenset({
 
 MAX_SCAN_DEPTH = 8
 
+OBSIDIAN_PLATFORM_ID = "obsidian"
+OBSIDIAN_PLATFORM_NAME = "Obsidian"
+OBSIDIAN_SCAN_SOURCES = [
+    Path(".skills"),
+    Path(".agents/skills"),
+    Path(".claude/skills"),
+]
+
+
+def fnv1a_path_hash(path: str) -> str:
+    h = 0xCBF29CE484222325
+    for byte in path.encode("utf-8"):
+        h ^= byte
+        h = (h * 0x00000100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return f"{h:016x}"
+
 
 def _find_skill_md(skill_dir: Path) -> Path | None:
     for name in ("SKILL.md", "skill.md"):
@@ -289,5 +305,39 @@ class ProjectScanner:
         return skills
 
     def _scan_obsidian_vault(self, vault_dir: Path, projects: list[dict], seen: set[str]) -> None:
-        # Placeholder — implemented in Task 4
-        pass
+        vault_str = str(vault_dir)
+        if vault_str in seen:
+            return
+        vault_hash = fnv1a_path_hash(vault_str)
+        selected: dict[str, dict] = {}
+        for rel_source in OBSIDIAN_SCAN_SOURCES:
+            source_dir = vault_dir / rel_source
+            if not source_dir.is_dir():
+                continue
+            for entry in sorted(source_dir.iterdir()):
+                if not entry.is_dir():
+                    continue
+                skill_md = _find_skill_md(entry)
+                if not skill_md:
+                    continue
+                skill_id = entry.name
+                if skill_id in selected:
+                    continue
+                name, description = _parse_skill_md(skill_md)
+                qualified_id = f"{OBSIDIAN_PLATFORM_ID}__{vault_hash}__{skill_id}"
+                selected[skill_id] = {
+                    "id": qualified_id,
+                    "name": name or skill_id,
+                    "description": description,
+                    "file_path": str(skill_md),
+                    "dir_path": str(entry),
+                    "platform_id": OBSIDIAN_PLATFORM_ID,
+                    "platform_name": OBSIDIAN_PLATFORM_NAME,
+                }
+        if selected:
+            seen.add(vault_str)
+            projects.append({
+                "project_path": vault_str,
+                "project_name": vault_dir.name,
+                "skills": list(selected.values()),
+            })
