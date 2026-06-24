@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -137,3 +138,156 @@ def default_scan_roots(home: Path) -> list[dict]:
             "is_builtin": True,
         })
     return roots
+
+
+PROJECT_SCAN_SKIP_DIRS = frozenset({
+    "node_modules", ".git", "target", "dist", "build",
+    "__pycache__", ".cache", ".venv", "venv", ".next",
+    ".nuxt", ".mypy_cache", ".pytest_cache", ".tox",
+    ".idea", ".vscode",
+})
+
+MAX_SCAN_DEPTH = 8
+
+
+def _find_skill_md(skill_dir: Path) -> Path | None:
+    for name in ("SKILL.md", "skill.md"):
+        candidate = skill_dir / name
+        if candidate.exists() and candidate.is_file():
+            return candidate
+    md_files = sorted(skill_dir.glob("*.md"))
+    return md_files[0] if md_files else None
+
+
+def _parse_skill_md(skill_md: Path) -> tuple[str | None, str | None]:
+    try:
+        content = skill_md.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None, None
+    match = re.match(r"\A---\s*\n(.*?)\n---\s*\n", content, re.DOTALL)
+    if not match:
+        return None, None
+    name = None
+    description = None
+    for line in match.group(1).splitlines():
+        line = line.strip()
+        if not line or ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        value = value.strip().strip('"').strip("'")
+        if key.strip() == "name":
+            name = value
+        elif key.strip() == "description":
+            description = value
+    return name, description
+
+
+def platform_patterns_from_registry(platforms: list) -> list[tuple[str, str, Path]]:
+    patterns = []
+    seen: set[Path] = set()
+    for p in platforms:
+        if p.id == "central" or not p.project_skills_dir:
+            continue
+        rel = Path(p.project_skills_dir)
+        if rel in seen:
+            continue
+        seen.add(rel)
+        patterns.append((p.id, p.display_name, rel))
+    return patterns
+
+
+class ProjectScanner:
+    def __init__(
+        self,
+        scan_roots: list[dict],
+        platform_patterns: list[tuple[str, str, Path]],
+        max_depth: int = MAX_SCAN_DEPTH,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        self.scan_roots = scan_roots
+        self.platform_patterns = platform_patterns
+        self.max_depth = max_depth
+        self.cancel = cancel_event or threading.Event()
+
+    def scan(self) -> list[dict]:
+        projects: list[dict] = []
+        seen_project_paths: set[str] = set()
+        for root_info in self.scan_roots:
+            if not root_info.get("is_active", True):
+                continue
+            root_path = Path(root_info["path"])
+            if not root_path.is_dir():
+                continue
+            self._scan_root(root_path, projects, seen_project_paths)
+        return projects
+
+    def _scan_root(self, root: Path, projects: list[dict], seen: set[str]) -> None:
+        self._walk(root, projects, seen, depth=0)
+
+    def _walk(self, current: Path, projects: list[dict], seen: set[str], depth: int) -> None:
+        if depth > self.max_depth or self.cancel.is_set():
+            return
+        current_str = str(current)
+        if current_str in seen:
+            return
+        if (current / ".obsidian").is_dir():
+            self._scan_obsidian_vault(current, projects, seen)
+            return
+        project_skills = self._check_platform_patterns(current)
+        if project_skills:
+            seen.add(current_str)
+            projects.append({
+                "project_path": current_str,
+                "project_name": current.name,
+                "skills": project_skills,
+            })
+        try:
+            entries = sorted(current.iterdir())
+        except (OSError, PermissionError):
+            return
+        for entry in entries:
+            if self.cancel.is_set():
+                break
+            if not entry.is_dir():
+                continue
+            name = entry.name
+            if name in PROJECT_SCAN_SKIP_DIRS:
+                continue
+            if depth == 0 and name.startswith("."):
+                continue
+            self._walk(entry, projects, seen, depth + 1)
+
+    def _check_platform_patterns(self, project_dir: Path) -> list[dict]:
+        skills: list[dict] = []
+        seen_patterns: set[Path] = set()
+        for platform_id, display_name, rel_pattern in self.platform_patterns:
+            if rel_pattern in seen_patterns:
+                continue
+            seen_patterns.add(rel_pattern)
+            skill_root = project_dir / rel_pattern
+            if not skill_root.is_dir():
+                continue
+            for entry in sorted(skill_root.iterdir()):
+                if not entry.is_dir():
+                    continue
+                skill_md = _find_skill_md(entry)
+                if not skill_md:
+                    continue
+                name, description = _parse_skill_md(skill_md)
+                project_slug = project_dir.name.lower().replace(" ", "-")
+                skill_id = entry.name
+                qualified_id = f"{platform_id}__{project_slug}__{skill_id}"
+                skills.append({
+                    "id": qualified_id,
+                    "name": name or skill_id,
+                    "description": description,
+                    "file_path": str(skill_md),
+                    "dir_path": str(entry),
+                    "platform_id": platform_id,
+                    "platform_name": display_name,
+                })
+        return skills
+
+    def _scan_obsidian_vault(self, vault_dir: Path, projects: list[dict], seen: set[str]) -> None:
+        # Placeholder — implemented in Task 4
+        pass
