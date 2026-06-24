@@ -296,3 +296,78 @@ def cancel_scan() -> dict:
 @app.get("/api/discover/projects/results")
 def get_discovered_results() -> list[dict]:
     return store.list_discovered_skills()
+
+
+@app.post("/api/discover/projects/import")
+def import_discovered_skill(req: ImportDiscoveredRequest) -> dict:
+    discovered = store.get_discovered_skill(req.skill_id)
+    if not discovered:
+        raise HTTPException(
+            status_code=404,
+            detail=f"discovered skill not found: {req.skill_id}",
+        )
+    source_dir = Path(discovered["dir_path"])
+    skill_dir_name = source_dir.name
+
+    if req.target == "central":
+        central_root = registry.central_root.expanduser()
+        central_root.mkdir(parents=True, exist_ok=True)
+        target_dir = central_root / skill_dir_name
+        if target_dir.exists():
+            raise HTTPException(
+                status_code=409,
+                detail=f"skill '{skill_dir_name}' already in central",
+            )
+        from .installer import copy_tree
+        copy_tree(source_dir, target_dir)
+        store.delete_discovered_skill(req.skill_id)
+        registry.scan()
+        return {"skill_id": skill_dir_name, "target": "central", "path": str(target_dir)}
+
+    # Install to a specific agent
+    try:
+        platform = registry.get_platform(req.target)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"unknown agent: {req.target}")
+
+    target_root = Path(platform.global_skills_dir).expanduser()
+    target_root.mkdir(parents=True, exist_ok=True)
+    target_path = target_root / skill_dir_name
+    if target_path.exists() or target_path.is_symlink():
+        raise HTTPException(
+            status_code=409, detail=f"already installed to {req.target}"
+        )
+
+    # Centralize first
+    central_root = registry.central_root.expanduser()
+    central_root.mkdir(parents=True, exist_ok=True)
+    canonical = central_root / skill_dir_name
+    if not canonical.exists():
+        from .installer import copy_tree
+        copy_tree(source_dir, canonical)
+
+    # Symlink to target
+    from .installer import relative_symlink_target
+    from .models import InstallRecord
+    rel = relative_symlink_target(target_root, canonical)
+    try:
+        target_path.symlink_to(rel, target_is_directory=True)
+        mode = "symlink"
+    except OSError:
+        from .installer import copy_tree
+        copy_tree(canonical, target_path)
+        mode = "copy"
+
+    record = InstallRecord(
+        skill_dir_name, req.target, str(target_path), mode,
+        str(canonical) if mode == "symlink" else None,
+    )
+    store.upsert_installation(record)
+    store.delete_discovered_skill(req.skill_id)
+    registry.scan()
+    return {
+        "skill_id": skill_dir_name,
+        "target": req.target,
+        "mode": mode,
+        "path": str(target_path),
+    }
